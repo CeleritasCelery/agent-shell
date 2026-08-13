@@ -371,8 +371,9 @@ VALUE may be a string or a function that returns a string."
 Supports methods documented at
 https://cursor.com/docs/cli/acp#cursor-extension-methods.
 
-`cursor/update_todos' is documented as a notification, but Cursor
-often sends it as a request; reply so the agent does not stall.
+`cursor/update_todos' and `cursor/task' are documented as notifications,
+but Cursor often sends them as requests; reply so the agent does not
+stall.
 
 Return non-nil when the request was handled."
   (pcase (map-elt acp-request 'method)
@@ -388,6 +389,11 @@ Return non-nil when the request was handled."
      t)
     ("cursor/update_todos"
      (agent-shell-cursor--on-update-todos-request
+      :state state
+      :acp-request acp-request)
+     t)
+    ("cursor/task"
+     (agent-shell-cursor--on-task-request
       :state state
       :acp-request acp-request)
      t)
@@ -720,6 +726,65 @@ Display the todo list and auto-accept so the agent can continue."
                  (cons :merge merge)
                  (cons :todos todos)))
     (map-put! state :last-entry-type "cursor/update_todos")))
+
+(defun agent-shell-cursor--format-task-body (params)
+  "Return display text for cursor/task PARAMS."
+  (string-trim
+   (mapconcat
+    #'identity
+    (delq nil
+          (list
+           (map-elt params 'description)
+           (when-let* ((prompt (map-elt params 'prompt)))
+             (format "Prompt:\n%s" prompt))
+           (when-let* ((subagent-type (map-elt params 'subagentType)))
+             (format "Subagent: %s"
+                     (if (stringp subagent-type)
+                         subagent-type
+                       (map-elt subagent-type 'custom))))
+           (when-let* ((model (map-elt params 'model)))
+             (format "Model: %s" model))
+           (when-let* ((agent-id (map-elt params 'agentId)))
+             (format "Agent: %s" agent-id))
+           (when-let* ((duration (map-elt params 'durationMs)))
+             (format "Duration: %sms" duration))))
+    "\n\n")))
+
+(cl-defun agent-shell-cursor--on-task-request (&key state acp-request)
+  "Handle cursor/task ACP-REQUEST with STATE.
+
+Display the task and report completion so the agent can continue."
+  (let* ((params (map-elt acp-request 'params))
+         (request-id (map-elt acp-request 'id))
+         (tool-call-id (map-elt params 'toolCallId))
+         (agent-id (map-elt params 'agentId))
+         (duration (map-elt params 'durationMs)))
+    (agent-shell--update-fragment
+     :state state
+     :block-id (format "cursor-task-%s" (or tool-call-id request-id))
+     :label-left (propertize "Task" 'font-lock-face 'agent-shell-section-heading)
+     :body (agent-shell-cursor--format-task-body params)
+     :expanded t
+     :above-last-prompt (not (agent-shell--active-requests-p state)))
+    (agent-shell-cursor--send-extension-response
+     :state state
+     :request-id request-id
+     :outcome `((outcome . "completed")
+                ,@(when agent-id
+                    `((agentId . ,agent-id)))
+                ,@(when duration
+                    `((durationMs . ,duration)))))
+    (agent-shell--emit-event
+     :event 'cursor-task
+     :data (list (cons :request-id request-id)
+                 (cons :tool-call-id tool-call-id)
+                 (cons :description (map-elt params 'description))
+                 (cons :prompt (map-elt params 'prompt))
+                 (cons :subagent-type (map-elt params 'subagentType))
+                 (cons :model (map-elt params 'model))
+                 (cons :agent-id agent-id)
+                 (cons :duration-ms duration)))
+    (map-put! state :last-entry-type "cursor/task")))
 
 (provide 'agent-shell-cursor)
 
