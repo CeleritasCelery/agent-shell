@@ -1216,6 +1216,7 @@ OUTGOING-REQUEST-DECORATOR (passed through to `acp-make-client')."
         (cons :event-subscriptions nil)
         (cons :idle-timer nil)
         (cons :sleep-token nil)
+        (cons :waiting nil)
         (cons :active-requests nil)
         (cons :pending-prompts nil)
         (cons :usage (list (cons :total-tokens 0)
@@ -1896,6 +1897,7 @@ buffers are available or nothing was selected."
                              (string-pad (propertize (map-elt e :status)
                                                      'face (pcase (map-elt e :status)
                                                              ("busy" 'agent-shell-warning)
+                                                             ("waiting" 'agent-shell-error)
                                                              ("blocked" 'agent-shell-error)
                                                              (_ 'agent-shell-success)))
                                          (1+ status-width))
@@ -1933,6 +1935,32 @@ icon characters do not participate in `completing-read' matching."
                     "")))
           candidates))
 
+(defun agent-shell--mark-buffer-viewed (buffer)
+  "Clear the waiting state for BUFFER's agent shell.
+
+BUFFER may be an agent shell or one of its viewport buffers."
+  (when-let* ((shell-buffer
+               (with-current-buffer buffer
+                 (if (derived-mode-p 'agent-shell-mode)
+                     buffer
+                   (agent-shell-viewport--shell-buffer buffer))))
+              ((buffer-live-p shell-buffer)))
+    (with-current-buffer shell-buffer
+      (agent-shell--set-waiting (agent-shell--state) nil))))
+
+(defun agent-shell--mark-current-buffer-viewed ()
+  "Clear waiting state when the current shell or viewport is viewed."
+  (agent-shell--mark-buffer-viewed (current-buffer)))
+
+(defun agent-shell--track-buffer-views ()
+  "Track visits to the current agent shell or viewport buffer."
+  (add-hook 'buffer-list-update-hook
+            #'agent-shell--mark-current-buffer-viewed nil t))
+
+(add-hook 'agent-shell-mode-hook #'agent-shell--track-buffer-views)
+(add-hook 'agent-shell-viewport-view-mode-hook #'agent-shell--track-buffer-views)
+(add-hook 'agent-shell-viewport-edit-mode-hook #'agent-shell--track-buffer-views)
+
 (defun agent-shell-switch-buffer ()
   "Switch to another `agent-shell-mode' buffer via `completing-read'.
 When `agent-shell-prefer-viewport-interaction' is non-nil and an
@@ -1940,6 +1968,7 @@ associated viewport buffer exists, switch to that instead."
   (interactive)
   (let ((shell-buffer (agent-shell--read-shell-buffer
                        :prompt "Switch to agent-shell buffer: ")))
+    (agent-shell--mark-buffer-viewed shell-buffer)
     (switch-to-buffer (or (when agent-shell-prefer-viewport-interaction
                             (agent-shell-viewport--buffer
                              :shell-buffer shell-buffer
@@ -2026,15 +2055,15 @@ When SHELL-BUFFER is non-nil, check that buffer instead of the current one.
 Returns one of:
   `busy'    - Agent is actively processing.
   `blocked' - Agent is waiting for a permission response.
+  `waiting' - Agent finished its turn and has not been viewed.
   `ready'   - Agent is idle and ready for input."
   (with-current-buffer (or shell-buffer (current-buffer))
     (cond
      ((and (shell-maker-busy)
            (agent-shell--permission-pending-p)) 'blocked)
-     (t
-      (if (shell-maker-busy)
-          'busy
-        'ready)))))
+     ((shell-maker-busy) 'busy)
+     ((map-elt (agent-shell--state) :waiting) 'waiting)
+     (t 'ready))))
 
 (defun agent-shell-interrupt (&optional force)
   "Interrupt in-progress request and reject all pending permissions.
@@ -5995,6 +6024,7 @@ INSTALL-INSTRUCTIONS is optional installation guidance."
 (defun agent-shell--display-buffer (shell-buffer)
   "Toggle agent SHELL-BUFFER display."
   (interactive)
+  (agent-shell--mark-buffer-viewed shell-buffer)
   (if (get-buffer-window shell-buffer)
       (select-window (get-buffer-window shell-buffer))
     (select-window (display-buffer shell-buffer agent-shell-display-action))))
@@ -6172,6 +6202,23 @@ recorded in STATE and released by `agent-shell--uninhibit-sleep'."
     (system-sleep-unblock-sleep token)
     (map-put! state :sleep-token nil)))
 
+(defun agent-shell--state-visible-p (state)
+  "Return non-nil when STATE's shell or viewport is visible."
+  (when-let* ((shell-buffer (map-elt state :buffer))
+              ((buffer-live-p shell-buffer)))
+    (or (get-buffer-window shell-buffer t)
+        (when-let* ((viewport-buffer
+                     (agent-shell-viewport--buffer
+                      :shell-buffer shell-buffer
+                      :existing-only t)))
+          (get-buffer-window viewport-buffer t)))))
+
+(defun agent-shell--set-waiting (state waiting)
+  "Set STATE's waiting flag to WAITING, migrating older live state."
+  (if (map-contains-key state :waiting)
+      (map-put! state :waiting waiting)
+    (nconc state (list (cons :waiting waiting)))))
+
 (defun agent-shell--sync-system-sleep (state)
   "Block or release system sleep to match STATE's shell status.
 Blocks only while `agent-shell-status' is `busy' (the agent is actively
@@ -6195,6 +6242,12 @@ DATA is an optional alist of event-specific data."
         (event-alist (list (cons :event event))))
     (when data
       (push (cons :data data) event-alist))
+    (pcase event
+      ('turn-complete
+       (agent-shell--set-waiting
+        state (not (agent-shell--state-visible-p state))))
+      ('input-submitted
+       (agent-shell--set-waiting state nil)))
     ;; Keep the system awake while the agent is working.  `error' and
     ;; `clean-up' are emitted before the shell clears its busy state, so
     ;; release explicitly rather than reading a stale status.
