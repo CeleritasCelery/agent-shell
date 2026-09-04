@@ -41,7 +41,9 @@
 
 (require 'map)
 (require 'seq)
-(eval-when-compile (require 'subr-x))
+(eval-when-compile
+  (require 'cl-lib)
+  (require 'subr-x))
 
 (defvar agent-shell-prompt-queue-setup-minibuffer-functions)
 
@@ -159,29 +161,39 @@ so a label following it needs a full pad rather than a single newline."
     (or (= beg (point-min))
         (eq (char-before beg) ?\n))))
 
-(defun agent-shell-chat--overlay-in (beg end category)
-  "Return an existing label overlay of CATEGORY between BEG and END, or nil."
-  (seq-find (lambda (overlay) (eq (overlay-get overlay 'category) category))
-            (overlays-in beg (max end (1+ beg)))))
+(cl-defun agent-shell-chat--ensure-overlay (&key tag beg end props rear-advance
+                                                 (anchor-beg beg)
+                                                 (anchor-end end))
+  "Ensure a TAG overlay spans BEG..END carrying PROPS.
 
-(defun agent-shell-chat--upsert-overlay (category anchor-beg anchor-end beg end props)
-  "Ensure a CATEGORY overlay spans BEG..END carrying PROPS.
+TAG is a symbol naming what the overlay is for (`me', `agent' and so
+on), held in an `agent-shell-chat--tag' property of its own rather
+than in `category': a `category' hands redisplay every property its
+symbol carries, so a value that also names a face lends its internal face
+id and floods `*Messages*' with \"Invalid face reference\".  A property
+of our own carries nothing.
 
-PROPS is an alist of overlay property to value.  Reuses an existing
-CATEGORY overlay overlapping ANCHOR-BEG..ANCHOR-END (moving it when the
-span changed), otherwise creates one."
-  (let* ((existing (seq-filter (lambda (overlay)
-                                 (eq (overlay-get overlay 'category) category))
-                               (overlays-in anchor-beg (max anchor-end (1+ anchor-beg)))))
-         (overlay (or (car existing)
-                      (let ((created (make-overlay beg end)))
-                        (overlay-put created 'category category)
-                        (overlay-put created 'evaporate t)
-                        created))))
-    ;; Delete stray duplicates: relabels re-create an overlay whenever its
-    ;; span has drifted outside the search range, so more than one can pile up.
-    (dolist (extra (cdr existing))
-      (delete-overlay extra))
+PROPS is an alist of overlay property to value.  Reuses an existing TAG
+overlay overlapping ANCHOR-BEG..ANCHOR-END (moving it when the span
+changed), otherwise creates one.  Reusing, and writing only what
+changed, leaves an unchanged buffer untouched: relabeling runs on every
+agent event, and each overlay write dirties its span for redisplay.
+
+ANCHOR-BEG..ANCHOR-END default to the span, and are widened only where
+an overlay is expected to sit somewhere its span no longer covers.
+
+With REAR-ADVANCE non-nil the overlay takes in text inserted at its end
+and is not `evaporate'd while empty, so it can hold properties over an
+input still being typed: relabeling is event-driven, so an overlay that
+stopped at the caret would never grow to cover what follows it."
+  (let ((overlay (or (seq-find (lambda (overlay)
+                                 (eq (overlay-get overlay 'agent-shell-chat--tag) tag))
+                               (overlays-in anchor-beg (max anchor-end (1+ anchor-beg))))
+                     (let ((created (make-overlay beg end nil nil rear-advance)))
+                       (overlay-put created 'agent-shell-chat--tag tag)
+                       (unless rear-advance
+                         (overlay-put created 'evaporate t))
+                       created))))
     (unless (and (= (overlay-start overlay) beg) (= (overlay-end overlay) end))
       (move-overlay overlay beg end))
     (map-do (lambda (property value)
@@ -190,13 +202,179 @@ span changed), otherwise creates one."
             props)
     overlay))
 
-(defun agent-shell-chat--gc-overlays (categories kept)
-  "Delete label overlays of CATEGORIES not in KEPT (a list of overlays).
+(defun agent-shell-chat--displayed-substring (start end)
+  "Return what the buffer shows between START and END, chat overlays applied.
+
+Chat mode hides the shell prompt and shell-maker's marker behind overlay
+`display', and draws its \"Me\"/agent labels with `before-string', so the
+buffer text and what the user sees disagree.  A copy should follow the
+screen, and `buffer-substring' alone cannot: overlays are not text.
+
+Only chat mode's own overlays are substituted, found by the
+`agent-shell-chat--tag' they already carry.  That keeps this out of the
+business of resolving overlapping overlays by priority, and means an
+image `display' put here by anything else is never stringified.
+
+`after-string' is left out: chat mode uses it for draft indentation,
+which is layout padding like the `line-prefix' a copy already drops.
+
+Returns `buffer-substring' unchanged when chat mode is off.
+
+For example, over a labelled turn whose buffer text is \"Claude> hi\"
+but which shows
+
+  Me
+
+  hi
+
+returns \"Me\\n\\nhi\"."
+  (if (bound-and-true-p agent-shell-chat-mode)
+      (let ((pieces nil)
+            (pos start))
+        (while (< pos end)
+          (let* ((overlay (seq-find (lambda (candidate)
+                                      (and (overlay-get candidate 'agent-shell-chat--tag)
+                                           (= (overlay-start candidate) pos)))
+                                    (overlays-in pos (min end (1+ pos)))))
+                 (display (and overlay (overlay-get overlay 'display)))
+                 (next (min end (next-overlay-change pos))))
+            (when-let* ((before (and overlay (overlay-get overlay 'before-string))))
+              (push before pieces))
+            (cond ((stringp display)
+                   (push display pieces)
+                   ;; Skip what the display stands in for, inner overlays
+                   ;; included.  `next' guarantees progress on an empty overlay.
+                   (setq pos (max next (min end (overlay-end overlay)))))
+                  (t
+                   (push (buffer-substring pos next) pieces)
+                   (setq pos next)))))
+        (mapconcat #'identity (nreverse pieces)))
+    (buffer-substring start end)))
+
+(defun agent-shell-chat--tagged-overlays-at (position)
+  "Return chat mode's own overlays starting at POSITION.
+Found by the `agent-shell-chat--tag' they carry, so overlays put here by
+anything else are left out."
+  (when (bound-and-true-p agent-shell-chat-mode)
+    (seq-filter (lambda (candidate)
+                  (and (overlay-get candidate 'agent-shell-chat--tag)
+                       (= (overlay-start candidate) position)))
+                (overlays-in position (1+ position)))))
+
+(defun agent-shell-chat--turn-label-at (position)
+  "Return the turn label chat mode draws at POSITION, or nil for none.
+
+Read from the overlay's `agent-shell-chat--tag' rather than its
+`before-string', which wraps the name in layout (blank lines, the prompt
+glyph).  An overlay drawing no label carries an empty `before-string'
+rather than none, so emptiness is what rules it out: counting it would
+label a turn twice.
+
+For example, at a submitted turn returns \"Me\"."
+  (when-let* ((labelled (seq-find
+                         (lambda (candidate)
+                           (and (memq (overlay-get candidate 'agent-shell-chat--tag)
+                                      '(me me-label agent))
+                                (not (string-empty-p
+                                      (or (overlay-get candidate 'before-string) "")))))
+                         (agent-shell-chat--tagged-overlays-at position))))
+    (if (eq (overlay-get labelled 'agent-shell-chat--tag) 'agent)
+        (agent-shell-chat--agent-name)
+      "Me")))
+
+(defun agent-shell-chat--hidden-range-at (position)
+  "Return the range chat mode draws over at POSITION, or nil for none.
+
+The text is hidden by an overlay `display' standing in its place, which
+is why a reader must not take it: it is not on screen.
+
+Keys `:start' and `:end' bound the hidden text, `:end' exclusive as in
+`buffer-substring', so a reader resumes there.
+
+For example, over a buffer reading \"Claude> question\" whose prompt is
+drawn over:
+
+  ((:start . 1) (:end . 9))
+
+putting the resume point at the \"q\" of \"question\"."
+  (when-let* ((hiding (seq-find (lambda (candidate)
+                                  (stringp (overlay-get candidate 'display)))
+                                (agent-shell-chat--tagged-overlays-at position))))
+    (list (cons :start (overlay-start hiding))
+          (cons :end (overlay-end hiding)))))
+
+(defun agent-shell-chat--draft-tail-indent (beg end)
+  "Return the indent a draft spanning BEG..END needs on its last line.
+
+A `line-prefix' hangs off the character a display row starts from, and a
+draft ending in a newline has none there: that row starts at end of
+buffer.  The caret would sit flush left until the first character landed
+to carry the prefix.  A string standing at that position indents the row
+instead, and gives way (to \"\") the moment there is a character for the
+prefix itself.
+
+For example, over a draft of \"one\\n\" returns the body indent, and over
+\"one\" returns \"\"."
+  (if (and (> end beg) (eq (char-before end) ?\n))
+      agent-shell-chat--body-indent
+    ""))
+
+(defun agent-shell-chat--draft-changed (draft after &rest _)
+  "Re-indent DRAFT's last line once a change to it has landed.
+
+Runs from DRAFT's own modification hooks, AFTER being non-nil once the
+change is in.  Kept off the relabel path: relabeling is event-driven and
+coalesced, so none runs between the newline that empties the last line
+and the character that fills it.
+
+Stops DRAFT at the end-of-prompt marker once the turn is submitted.  The
+marker and the response that follows it both arrive at end of buffer,
+which a rear-advancing overlay takes in, indenting the response as though
+it were still being typed until the next relabel drops the overlay.
+
+For example, over a DRAFT covering \"one\\n\" sets its `after-string' to
+the body indent, and over \"one\" sets it to \"\".  Once a submission has
+made that \"one\\n<marker>\", DRAFT is left ending before the marker, with
+an `after-string' of \"\"."
+  (when after
+    (let* ((submitted (text-property-any (overlay-start draft)
+                                         (overlay-end draft)
+                                         'shell-maker--marker t))
+           (indent (if submitted
+                       ""
+                     (agent-shell-chat--draft-tail-indent
+                      (overlay-start draft) (overlay-end draft)))))
+      (when submitted
+        (move-overlay draft (overlay-start draft) submitted))
+      (unless (equal (overlay-get draft 'after-string) indent)
+        (overlay-put draft 'after-string indent)))))
+
+(defun agent-shell-chat--search-marker-forward ()
+  "Search forward for shell-maker's end-of-prompt marker.
+Returns non-nil when one is found, leaving point and the match data where
+`re-search-forward' does, so callers read the bounds from the match.
+
+Only shell-maker's own marker counts, identified by the
+`shell-maker--marker' property it carries.  An agent quoting
+\"<shell-maker-end-of-prompt>\" back in its response writes the same
+characters without that property, and labeling those would open a second
+response inside the one being read.
+
+For example, over a propertized marker returns non-nil with point just
+past it, and over the same text unpropertized returns nil."
+  (let ((found nil))
+    (while (and (not found)
+                (re-search-forward "<shell-maker-end-of-prompt>" nil t))
+      (setq found (get-text-property (match-beginning 0) 'shell-maker--marker)))
+    found))
+
+(defun agent-shell-chat--gc-overlays (tags kept)
+  "Delete label overlays of TAGS not in KEPT (a list of overlays).
 Removes stale labels whose prompt run or marker was deleted (e.g. a live
 prompt a `session/push' removed), which relabeling would not otherwise
 reach."
   (dolist (overlay (overlays-in (point-min) (point-max)))
-    (when (and (memq (overlay-get overlay 'category) categories)
+    (when (and (memq (overlay-get overlay 'agent-shell-chat--tag) tags)
                (not (memq overlay kept)))
       (delete-overlay overlay))))
 
@@ -249,11 +427,13 @@ above, putting the first line of a multi-line input out of reach of
                (run-end (cdar runs))
                (next-pos (caadr runs))
                (limit (or next-pos (point-max)))
-               (marker-pos (save-excursion
-                             (goto-char run-end)
-                             (when (re-search-forward
-                                    "<shell-maker-end-of-prompt>" limit t)
-                               (match-beginning 0))))
+               ;; Matched by property rather than by text: an agent quoting
+               ;; "<shell-maker-end-of-prompt>" back writes the same
+               ;; characters without it, and reading those as a boundary
+               ;; would end the turn (and hide the live prompt's marker)
+               ;; mid-response.
+               (marker-pos (text-property-any run-end limit
+                                              'shell-maker--marker t))
                (input-end (or marker-pos limit))
                (blank (string-blank-p
                        (buffer-substring-no-properties run-end input-end)))
@@ -359,8 +539,8 @@ above, putting the first line of a multi-line input out of reach of
                               (1- pos)))
                ;; The live prompt's marker, shown before the input whether or
                ;; not text has been typed yet.  Keying this off `blank' would
-               ;; drop it the instant the user starts typing.  Carried as a
-               ;; `line-prefix', which occupies no buffer position.
+               ;; drop it the instant the user starts typing.  Carried as the
+               ;; covered prompt's `display', standing on its buffer positions.
                (marker (when (and live labeled)
                          (propertize (concat agent-shell-chat--body-indent
                                              agent-shell-chat--prompt)
@@ -380,46 +560,85 @@ above, putting the first line of a multi-line input out of reach of
           ;; Collapse whatever blank lines precede the one the label rides.
           (when (and label-nl (> label-nl start))
             (push
-             (agent-shell-chat--upsert-overlay
-              'agent-shell-chat-me-surplus start label-nl start label-nl
-              (list (cons 'display "")
-                    (cons 'line-prefix "")
-                    (cons 'wrap-prefix "")))
+             (agent-shell-chat--ensure-overlay
+              :tag 'me-surplus :beg start :end label-nl
+              :props (list (cons 'display "")
+                           (cons 'line-prefix "")
+                           (cons 'wrap-prefix "")))
              kept))
           ;; Carry the label on the newline above, left visible so it keeps
           ;; closing its line.
           (when label-nl
             (push
-             (agent-shell-chat--upsert-overlay
-              'agent-shell-chat-me-label label-nl pos label-nl pos
-              (list (cons 'before-string before)
-                    (cons 'line-prefix "")
-                    (cons 'wrap-prefix "")))
+             (agent-shell-chat--ensure-overlay
+              :tag 'me-label :beg label-nl :end pos
+              :props (list (cons 'before-string before)
+                           (cons 'line-prefix "")
+                           (cons 'wrap-prefix "")))
              kept))
           (push
-           (agent-shell-chat--upsert-overlay
-            'agent-shell-chat-me pos run-end (if label-nl pos start) end
-            ;; Hide the covered prompt with a `display' of \"\".
+           (agent-shell-chat--ensure-overlay
+            :tag 'me :beg (if label-nl pos start) :end end
+            ;; Anchor on the prompt run, which the span may start before: the
+            ;; span's start flips with `label-nl', and reuse has to survive
+            ;; that flip rather than strand the overlay it should have moved.
+            :anchor-beg pos :anchor-end run-end
+            ;; Replace the covered prompt: with the live prompt's marker when
+            ;; there is one, otherwise with \"\" to hide it.
             ;;
-            ;; Where a newline above carries the label, nothing is shown at
-            ;; this position: a string here would keep `previous-line' from
-            ;; settling on the input's first line.  The prefixes do the rest,
-            ;; occupying no buffer position of their own.  They indent this
-            ;; line, which the input's first line shares with the covered
-            ;; prompt, and carry the live prompt's marker (indent included).
-            ;; They also drop any tinted gutter inherited from that text.
+            ;; Where a newline above carries the label, no *inserted* string
+            ;; stands at this position: a `before-string' here would keep
+            ;; `previous-line' from settling on the input's first line.  The
+            ;; marker is safe as a `display' because it stands on the covered
+            ;; prompt's own positions rather than adding any, so vertical
+            ;; motion behaves as it did with the prompt text visible.
+            ;;
+            ;; It must not be a `line-prefix': that belongs to the whole line,
+            ;; and the input's first line shares this one, so redisplay cannot
+            ;; take its cheap single-line path -- every edit re-lays the line
+            ;; out and the input visibly paints unindented before jumping
+            ;; right.  `line-prefix' is left to `input-indent' alone, which
+            ;; only ever applies to a submitted turn, and still drops any
+            ;; tinted gutter inherited from the covered text.
             ;;
             ;; With no newline above, the label renders here instead and each
             ;; of its blank lines becomes a row of this line.  The marker
             ;; rejoins the label, and no prefix is set at all: either would
             ;; repeat down every row, marking or indenting the label along
             ;; with the input.
-            (list (cons 'before-string
-                        (if label-nl "" (concat before (or marker ""))))
-                  (cons 'display "")
-                  (cons 'line-prefix (if label-nl (or marker input-indent) ""))
-                  (cons 'wrap-prefix (if label-nl input-indent ""))))
+            :props (list (cons 'before-string
+                               (if label-nl "" (concat before (or marker ""))))
+                         (cons 'display (if label-nl (or marker "") ""))
+                         (cons 'line-prefix
+                               (if (and label-nl (not marker)) input-indent ""))
+                         (cons 'wrap-prefix (if label-nl input-indent ""))))
            kept)
+          ;; Indent the live prompt's draft below its first line, which the
+          ;; marker indents.  The overlay above covers the prompt text alone,
+          ;; so no row starting past it -- a wrapped one, or one a typed
+          ;; newline began -- ever sees a prefix of its own.  Rear-advancing
+          ;; and anchored at the input's start: it has to be in place, and
+          ;; grow, as characters arrive, since no relabel runs while typing.
+          (when (and live labeled)
+            (push
+             (agent-shell-chat--ensure-overlay
+              :tag 'me-draft :beg run-end :end (point-max)
+              :rear-advance t
+              :props (list (cons 'line-prefix agent-shell-chat--body-indent)
+                           (cons 'wrap-prefix agent-shell-chat--body-indent)
+                           ;; Indents a last line left empty by a newline,
+                           ;; which the prefix cannot reach.  The hooks keep
+                           ;; it in step with what is typed.
+                           (cons 'after-string
+                                 (agent-shell-chat--draft-tail-indent
+                                  run-end (point-max)))
+                           (cons 'modification-hooks
+                                 (list #'agent-shell-chat--draft-changed))
+                           (cons 'insert-in-front-hooks
+                                 (list #'agent-shell-chat--draft-changed))
+                           (cons 'insert-behind-hooks
+                                 (list #'agent-shell-chat--draft-changed))))
+             kept))
           ;; Indent a submitted turn's input so it aligns with the response
           ;; body.  The live prompt (input flows after the marker) and empty
           ;; prompts have no input to indent.
@@ -431,10 +650,10 @@ above, putting the first line of a multi-line input out of reach of
                                               (skip-chars-backward " \t\n")
                                               (point))))
               (push
-               (agent-shell-chat--upsert-overlay
-                'agent-shell-chat-me-input end input-last end input-last
-                (list (cons 'line-prefix agent-shell-chat--body-indent)
-                      (cons 'wrap-prefix agent-shell-chat--body-indent)))
+               (agent-shell-chat--ensure-overlay
+                :tag 'me-input :beg end :end input-last
+                :props (list (cons 'line-prefix agent-shell-chat--body-indent)
+                             (cons 'wrap-prefix agent-shell-chat--body-indent)))
                kept)))
           ;; A hidden label emits no pad of its own, so hand its lead to
           ;; whichever label renders next.
@@ -442,12 +661,20 @@ above, putting the first line of a multi-line input out of reach of
           (setq prev-end run-end)
           (setq runs (cdr runs))))
       ;; Drop stale labels whose prompt run was deleted (e.g. a live prompt a
-      ;; `session/push' removed) and which no upsert above reached.
-      (agent-shell-chat--gc-overlays '(agent-shell-chat-me
-                                       agent-shell-chat-me-label
-                                       agent-shell-chat-me-surplus
-                                       agent-shell-chat-me-input)
-                                     kept))))
+      ;; `session/push' removed) and which no label above reached.
+      (agent-shell-chat--gc-overlays '(me me-label me-surplus me-input me-draft)
+                                     kept)
+      ;; Labels from before chat overlays stopped using `category': an upgrade
+      ;; reloads this file into a running session (see
+      ;; `package--reload-previously-loaded'), where relabeling no longer
+      ;; recognises them and they render the label a second time.
+      ;; TODO: Remove after 2026-09-28.
+      (dolist (overlay (overlays-in (point-min) (point-max)))
+        (when (memq (overlay-get overlay 'category)
+                    '(agent-shell-chat-me agent-shell-chat-me-label
+                                          agent-shell-chat-me-surplus
+                                          agent-shell-chat-me-input))
+          (delete-overlay overlay))))))
 
 (defun agent-shell-chat--label-responses ()
   "Overlay the agent label before every response in the current buffer.
@@ -464,7 +691,7 @@ newline would merge the input line into the response for line motion
                   (agent-shell-chat--agent-name)
                   'agent-shell-chat-agent-label))
           (kept nil))
-      (while (re-search-forward "<shell-maker-end-of-prompt>" nil t)
+      (while (agent-shell-chat--search-marker-forward)
         (let* ((mbeg (match-beginning 0))
                (mend (match-end 0))
                (end (save-excursion
@@ -517,17 +744,22 @@ newline would merge the input line into the response for line motion
                                      (agent-shell-chat--prompt-face-p
                                       (get-text-property (point) 'font-lock-face))))))
           ;; A turn with no response is not labeled; its stale overlay, if
-          ;; any, is dropped by the `--gc-overlays' sweep below.  Anchor the
-          ;; reuse search on the whole span, not just the marker: a restored
-          ;; turn's overlay starts past the marker (keeping the terminator
-          ;; visible), so a marker-only anchor would miss it.
+          ;; any, is dropped by the `--gc-overlays' sweep below.  Widen the
+          ;; anchor back to the marker: a restored turn's overlay starts past
+          ;; it (keeping the terminator visible), and the span alone would
+          ;; miss the overlay it should have reused.
           (unless response-empty
             (push
-             (agent-shell-chat--upsert-overlay
-              'agent-shell-chat-agent mbeg end start end
-              (list (cons 'before-string before) (cons 'display "")))
+             (agent-shell-chat--ensure-overlay
+              :tag 'agent :beg start :end end
+              :anchor-beg mbeg :anchor-end end
+              :props (list (cons 'before-string before) (cons 'display "")))
              kept))))
-      (agent-shell-chat--gc-overlays '(agent-shell-chat-agent) kept))))
+      (agent-shell-chat--gc-overlays '(agent) kept)
+      ;; TODO: Remove after 2026-09-28 (see `agent-shell-chat--label-prompts').
+      (dolist (overlay (overlays-in (point-min) (point-max)))
+        (when (eq (overlay-get overlay 'category) 'agent-shell-chat-agent)
+          (delete-overlay overlay))))))
 
 (defun agent-shell-chat--relabel ()
   "Apply the `Me' and agent labels to the current buffer (idempotent).
@@ -567,7 +799,7 @@ and from `shell-maker-finish-output-hook' (which covers `clear')."
           (run-at-time 0 nil #'agent-shell-chat--relabel-buffer (current-buffer)))))
 
 (defun agent-shell-chat--decorate-prompt-region (beg end)
-  "Hide the shell prompt between BEG and END behind the `Me\=' label.
+  "Hide the shell prompt between BEG and END behind the `Me' label.
 
 Used where the prompt is read outside the shell, so it reads the way the
 shell renders its own.  Returns the overlay.
@@ -579,7 +811,7 @@ replaced by the label, a blank line, and the marker the input follows:
 
     \N{U+276F} "
   (let ((overlay (make-overlay beg end)))
-    (overlay-put overlay 'category 'agent-shell-chat-me)
+    (overlay-put overlay 'agent-shell-chat--tag 'me)
     (overlay-put overlay 'display "")
     ;; Laid out as the shell lays out its own live prompt, without its
     ;; leading pad: nothing sits above this one to separate it from.
@@ -592,14 +824,14 @@ replaced by the label, a blank line, and the marker the input follows:
     overlay))
 
 (defun agent-shell-chat--decorate-queued-prompt (event)
-  "Label the queued prompt being read for EVENT\='s shell.
+  "Label the queued prompt being read for EVENT\\='s shell.
 
-Runs from `agent-shell-prompt-queue-setup-minibuffer-functions\=' with the
+Runs from `agent-shell-prompt-queue-setup-minibuffer-functions' with the
 minibuffer current, and leaves shells with chat mode off alone.
 
 EVENT is an alist as that hook documents, for example:
 
-  \='((:shell-buffer . #<buffer Claude Agent @ agent-shell>))"
+  \\='((:shell-buffer . #<buffer Claude Agent @ agent-shell>))"
   (when-let* ((shell-buffer (map-elt event :shell-buffer))
               ((buffer-local-value 'agent-shell-chat-mode shell-buffer)))
     (agent-shell-chat--decorate-prompt-region (point-min) (minibuffer-prompt-end))))
@@ -633,11 +865,15 @@ too."
     (agent-shell-unsubscribe :subscription agent-shell-chat--subscription))
   (when (timerp agent-shell-chat--relabel-timer)
     (cancel-timer agent-shell-chat--relabel-timer))
-  (remove-overlays (point-min) (point-max) 'category 'agent-shell-chat-me)
-  (remove-overlays (point-min) (point-max) 'category 'agent-shell-chat-me-label)
-  (remove-overlays (point-min) (point-max) 'category 'agent-shell-chat-me-surplus)
-  (remove-overlays (point-min) (point-max) 'category 'agent-shell-chat-me-input)
-  (remove-overlays (point-min) (point-max) 'category 'agent-shell-chat-agent)
+  (dolist (tag '(me me-label me-surplus me-input me-draft agent))
+    (remove-overlays (point-min) (point-max) 'agent-shell-chat--tag tag))
+  ;; Labels from before chat overlays stopped using `category'.
+  ;; TODO: Remove after 2026-09-28 (see `agent-shell-chat--label-prompts').
+  (dolist (category '(agent-shell-chat-me agent-shell-chat-me-label
+                                          agent-shell-chat-me-surplus
+                                          agent-shell-chat-me-input
+                                          agent-shell-chat-agent))
+    (remove-overlays (point-min) (point-max) 'category category))
   ;; The minibuffer hook is global, so it goes once the last shell drops it.
   (unless (seq-find (lambda (buffer)
                       (buffer-local-value 'agent-shell-chat-mode buffer))
@@ -671,6 +907,20 @@ Enable it for new shells by default with `agent-shell-chat-mode-enabled'."
     ;; Undo the toggle before erroring so the mode does not read as on.
     (setq agent-shell-chat-mode nil)
     (user-error "Not in an `agent-shell' buffer"))))
+
+;; Shells labeled by a version that named overlays with `category' keep
+;; overlays relabeling no longer recognises, which render their label a
+;; second time.  A package upgrade reloads this file into the running
+;; session (see `package--reload-previously-loaded'), so relabel there and
+;; then rather than leaving those shells wrong until their next turn.
+;; TODO: Remove after 2026-09-28.
+(dolist (buffer (buffer-list))
+  (when (buffer-local-value 'agent-shell-chat--labeled buffer)
+    (with-current-buffer buffer
+      ;; Demoted: this runs while the package loads, so one odd shell
+      ;; reports itself rather than taking the load down with it.
+      (with-demoted-errors "agent-shell-chat: %S"
+        (agent-shell-chat--relabel)))))
 
 (provide 'agent-shell-chat-mode)
 

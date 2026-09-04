@@ -466,14 +466,6 @@ body un-fontified."
         ;; chunk and would otherwise clear our `face' properties.
         (agent-shell-markdown--mirror-face-to-font-lock-face
          (point-min) (point-max))
-        ;; Tag rendered chars so a yank into another buffer drops the
-        ;; styling, display overrides, internal markers, and keymaps
-        ;; we layered on — paste should give plain chars, not our
-        ;; implementation cruft.
-        (put-text-property (point-min) (point-max)
-                           'yank-handler
-                           (list (lambda (s)
-                                   (insert (substring-no-properties s)))))
         ;; Mark rendered chars `fontified' so jit-lock never re-runs over
         ;; them during a mouse drag.  We style via `face'/`font-lock-face'
         ;; text properties, not font-lock keywords (`font-lock-defaults'
@@ -3767,8 +3759,57 @@ inside a cell.  Each is re-established after the insert anyway."
         (setq props (cddr props))))
     (nreverse carried)))
 
-(defun agent-shell-markdown-reconstruct (beg end)
+(defun agent-shell-markdown-header-level (source)
+  "Return the heading level SOURCE opens with, or nil when it opens none.
+
+SOURCE is a span's stashed markdown, as stamped on
+`agent-shell-markdown-source'.  Only a span the renderer stashed as a
+header is considered, so a \"#\" opening a line inside a fenced code
+block is never mistaken for one.
+
+For example:
+
+  \"## Sub\"  => 2
+  \"body\"   => nil"
+  (when (string-match (rx bos (zero-or-more blank) (group (one-or-more "#"))
+                          (one-or-more blank))
+                      source)
+    (length (match-string 1 source))))
+
+(defun agent-shell-markdown-deepest-header (beg end)
+  "Return the deepest heading level rendered between BEG and END, or nil.
+
+Callers nesting the text under headings of their own use this to work
+out how far they can push the agent's headings down before running past
+the six levels markdown allows.
+
+For example, over a region rendering \"# Top\" and \"#### Deep\" returns 4,
+leaving room to push everything down two levels."
+  (let ((deepest nil)
+        (pos beg))
+    (while (< pos end)
+      (when-let* ((source (get-text-property pos 'agent-shell-markdown-source))
+                  (level (agent-shell-markdown-header-level source)))
+        (setq deepest (max level (or deepest 0))))
+      (setq pos (or (next-single-property-change
+                     pos 'agent-shell-markdown-source nil end)
+                    end)))
+    deepest))
+
+(defun agent-shell-markdown--deepen-header (source levels)
+  "Return SOURCE with its heading pushed down LEVELS, or SOURCE unchanged.
+SOURCE keeps its text when it opens no heading."
+  (if (agent-shell-markdown-header-level source)
+      (concat (make-string levels ?#) source)
+    source))
+
+(defun agent-shell-markdown-reconstruct (beg end &optional deepen)
   "Return the text between BEG and END with the original markdown restored.
+
+With DEEPEN, every heading is pushed down that many levels, so a caller
+can nest the result under headings of its own.  Applied per stashed
+span, never by scanning the output, so a \"#\" opening a line inside a
+fenced code block is left alone.
 
 Each rendered construct stashes the markdown for its span on the
 `agent-shell-markdown-source' text property.  A span fully contained
@@ -3805,7 +3846,7 @@ always fully inside the markup span, so the containment test holds)."
                      (min (1+ pos) (point-max))
                      'agent-shell-markdown-source nil (point-min))
                     beg))
-           source)
+           (if deepen (agent-shell-markdown--deepen-header source deepen) source))
           ;; Plain text, or a partially-selected span: emit as shown.
           (t (buffer-substring-no-properties pos limit)))
          parts)
@@ -4289,7 +4330,8 @@ Emacs 31+, falling back to `browse-url-of-file' on earlier versions."
 (defun agent-shell-markdown--binary-file-p (file)
   "Return non-nil when FILE looks binary (a NUL byte in its first 4KB).
 This is the heuristic git uses to tell binary from text."
-  (and (file-readable-p file)
+  (and (file-regular-p file)
+       (file-readable-p file)
        (with-temp-buffer
          (set-buffer-multibyte nil)
          (insert-file-contents-literally file nil 0 4096)
@@ -5034,11 +5076,11 @@ subsequent calls from re-processing them — important for
 streaming, where the convert/replace-markup function may be
 invoked many times as content grows.
 
-One pass reads past the tag.  `agent-shell-markdown--linkify-file-references\='
-links a `path:line\=' citation sitting in an inline `code\=' span, which
+One pass reads past the tag.  `agent-shell-markdown--linkify-file-references'
+links a `path:line' citation sitting in an inline `code' span, which
 agents write nearly all of them in.  It tells those spans apart by the
 inline ranges it is handed, never by the tag, so every other tagged
-range is still left alone (see `agent-shell-markdown--linkify-url\=')."
+range is still left alone (see `agent-shell-markdown--linkify-url')."
   (let ((ranges '())
         (pos (point-min))
         (limit (point-max)))
